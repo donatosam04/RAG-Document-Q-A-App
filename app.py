@@ -3,24 +3,17 @@ DocMind — RAG PDF Chatbot
 Stack: Groq · Sentence Transformers · FAISS · LangChain v1.x
 """
 
+import gc
 import os
+import shutil
 import tempfile
+import traceback as _traceback
 import requests
 
 import streamlit as st
 from dotenv import load_dotenv
 
-from langchain_community.document_loaders import PyPDFLoader
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_community.vectorstores import FAISS
-try:
-    from langchain_huggingface import HuggingFaceEmbeddings
-except ModuleNotFoundError:
-    from langchain_community.embeddings.huggingface import HuggingFaceEmbeddings
-from langchain_groq import ChatGroq
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.output_parsers import StrOutputParser
-from langchain_core.runnables import RunnablePassthrough, RunnableLambda
 
 load_dotenv()
 
@@ -156,7 +149,8 @@ div[data-testid="stAlert"] { border-radius: 6px !important; font-size: 0.84rem !
 """, unsafe_allow_html=True)
 
 # ─── Session state ─────────────────────────────────────────────────────────────
-if "vectorstore"  not in st.session_state: st.session_state.vectorstore  = None
+if "index_ready"  not in st.session_state: st.session_state.index_ready  = False
+if "index_path"   not in st.session_state: st.session_state.index_path   = "faiss_index"
 if "chat_history" not in st.session_state: st.session_state.chat_history = []
 if "doc_name"     not in st.session_state: st.session_state.doc_name     = ""
 if "doc_chunks"   not in st.session_state: st.session_state.doc_chunks   = 0
@@ -203,9 +197,14 @@ def test_connection(api_key):
 
 @st.cache_resource(show_spinner=False)
 def get_embeddings():
+    try:
+        from langchain_huggingface import HuggingFaceEmbeddings
+    except ModuleNotFoundError:
+        from langchain_community.embeddings.huggingface import HuggingFaceEmbeddings
+
     return HuggingFaceEmbeddings(
         model_name=EMBED_MODEL,
-        encode_kwargs={"batch_size": 16, "normalize_embeddings": True},
+        encode_kwargs={"batch_size": 8, "normalize_embeddings": True},
     )
 
 
@@ -214,6 +213,10 @@ def _fmt_docs(docs):
 
 
 def build_chain(vs, api_key, model, k):
+    from langchain_core.output_parsers import StrOutputParser
+    from langchain_core.runnables import RunnableLambda, RunnablePassthrough
+    from langchain_groq import ChatGroq
+
     retriever = vs.as_retriever(search_type="similarity", search_kwargs={"k": k})
     llm = ChatGroq(model=model, api_key=api_key, temperature=0.0, max_tokens=1024)
     return (
@@ -224,7 +227,62 @@ def build_chain(vs, api_key, model, k):
 
 def save_index(vs, path="faiss_index"):   vs.save_local(path)
 def load_index(emb, path="faiss_index"):
+    from langchain_community.vectorstores import FAISS
+
     return FAISS.load_local(path, emb, allow_dangerous_deserialization=True)
+
+
+def build_index_from_pdf(pdf_path, emb, batch_size=4, chunk_size=800, chunk_overlap=120):
+    from langchain_community.document_loaders import PyPDFLoader
+    from langchain_community.vectorstores import FAISS
+    from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+    loader = PyPDFLoader(pdf_path)
+    splitter = RecursiveCharacterTextSplitter(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
+    pages = loader.lazy_load() if hasattr(loader, "lazy_load") else loader.load()
+
+    vectorstore = None
+    pending_chunks = []
+    total_chunks = 0
+
+    for page in pages:
+        page_chunks = splitter.split_documents([page])
+        total_chunks += len(page_chunks)
+        pending_chunks.extend(page_chunks)
+
+        if len(pending_chunks) >= batch_size:
+            if vectorstore is None:
+                vectorstore = FAISS.from_documents(pending_chunks, emb)
+            else:
+                vectorstore.add_documents(pending_chunks)
+            pending_chunks.clear()
+            gc.collect()
+
+    if pending_chunks:
+        if vectorstore is None:
+            vectorstore = FAISS.from_documents(pending_chunks, emb)
+        else:
+            vectorstore.add_documents(pending_chunks)
+        del pending_chunks
+        gc.collect()
+
+    if vectorstore is None:
+        raise ValueError("No searchable text was extracted from the PDF.")
+
+    return vectorstore, total_chunks
+
+
+def _clear_document_state():
+    st.session_state.index_ready = False
+    st.session_state.index_path = "faiss_index"
+    st.session_state.chat_history = []
+    st.session_state.doc_name = ""
+    st.session_state.doc_chunks = 0
+
+
+def _load_active_vectorstore():
+    emb = get_embeddings()
+    return load_index(emb, st.session_state.index_path)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -267,7 +325,7 @@ with st.sidebar:
 
     st.markdown("<hr style='border:none;border-top:1px solid #21262d;margin:1rem 0;'>", unsafe_allow_html=True)
 
-    if st.session_state.vectorstore is not None:
+    if st.session_state.index_ready:
         st.markdown(
             f"<p style='color:#3fb950;font-size:0.78rem;font-weight:600;margin:0 0 2px 0;'>● Document loaded</p>"
             f"<p style='color:#8b949e;font-size:0.78rem;margin:0;word-break:break-all;'>{st.session_state.doc_name}</p>"
@@ -275,10 +333,7 @@ with st.sidebar:
             unsafe_allow_html=True,
         )
         if st.button("Unload Document", use_container_width=True):
-            st.session_state.vectorstore  = None
-            st.session_state.chat_history = []
-            st.session_state.doc_name     = ""
-            st.session_state.doc_chunks   = 0
+            _clear_document_state()
             st.rerun()
     else:
         st.markdown("<p style='color:#484f58;font-size:0.78rem;'>No document loaded</p>", unsafe_allow_html=True)
@@ -299,7 +354,7 @@ with st.sidebar:
 # ══════════════════════════════════════════════════════════════════════════════
 #  MAIN — UPLOAD STATE
 # ══════════════════════════════════════════════════════════════════════════════
-if st.session_state.vectorstore is None:
+if not st.session_state.index_ready:
 
     st.markdown(
         "<h1 style='color:#e6edf3;font-size:1.6rem;font-weight:700;margin:0 0 0.3rem 0;'>Upload a PDF</h1>"
@@ -338,44 +393,75 @@ if st.session_state.vectorstore is None:
                     st.error("Set your Groq API key in the sidebar first.")
                 else:
                     bar = st.progress(0, text="Starting…")
-
-                    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
-                        tmp.write(uploaded_file.read())
-                        pdf_path = tmp.name
-                    bar.progress(10, text="File saved…")
-
+                    pdf_path = None
                     try:
-                        bar.progress(20, text="Loading embedding model (all-MiniLM-L6-v2)…")
-                        emb = get_embeddings()
-                        bar.progress(45, text="Embedding model ready")
-                    except Exception as e:
-                        st.error(f"Embedding error: {e}")
-                        st.stop()
+                        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+                            uploaded_file.seek(0)
+                            shutil.copyfileobj(uploaded_file, tmp)
+                            pdf_path = tmp.name
+                        bar.progress(10, text="File saved…")
 
-                    try:
-                        bar.progress(55, text="Parsing PDF…")
-                        raw_docs = PyPDFLoader(pdf_path).load()
-                        chunks = RecursiveCharacterTextSplitter(
-                            chunk_size=800, chunk_overlap=120
-                        ).split_documents(raw_docs)
-                        bar.progress(72, text=f"Created {len(chunks)} chunks")
-                    except Exception as e:
-                        st.error(f"PDF parse error: {e}")
-                        st.stop()
+                        try:
+                            bar.progress(20, text="Loading embedding model (all-MiniLM-L6-v2)…")
+                            emb = get_embeddings()
+                            bar.progress(45, text="Embedding model ready")
+                        except Exception as e:
+                            st.error(f"Embedding error: {e}")
+                            st.stop()
 
-                    try:
-                        bar.progress(82, text="Building FAISS index…")
-                        vs = FAISS.from_documents(chunks, emb)
-                        save_index(vs)
-                        bar.progress(100, text="Done!")
-                        st.session_state.vectorstore = vs
-                        st.session_state.doc_name    = uploaded_file.name
-                        st.session_state.doc_chunks  = len(chunks)
-                    except Exception as e:
-                        st.error(f"Index error: {e}")
-                        st.stop()
+                        try:
+                            bar.progress(55, text="Parsing PDF and building batches…")
+                            vs, chunk_count = build_index_from_pdf(pdf_path, emb)
+                            bar.progress(72, text=f"Created {chunk_count} chunks")
+                        except Exception as e:
+                            st.error(f"PDF parse error: {e}")
+                            st.stop()
 
-                    st.rerun()
+                        try:
+                            bar.progress(82, text="Building FAISS index…")
+                            print("[POST-IDX 1] save_index() starting")
+                            save_index(vs)
+                            print("[POST-IDX 2] save_index() done — index written to disk")
+                            bar.progress(100, text="Done!")
+                            print("[POST-IDX 3] bar.progress(100) sent — Done! now visible in browser")
+                            st.session_state.index_ready = True
+                            print("[POST-IDX 4] session_state.index_ready = True")
+                            st.session_state.index_path  = "faiss_index"
+                            print("[POST-IDX 5] session_state.index_path set")
+                            st.session_state.doc_name    = uploaded_file.name
+                            print("[POST-IDX 6] session_state.doc_name set")
+                            st.session_state.doc_chunks  = chunk_count
+                            print("[POST-IDX 7] session_state.doc_chunks set")
+                            del emb
+                            print("[POST-IDX 8] del emb done")
+                            del vs
+                            print("[POST-IDX 9] del vs done")
+                            gc.collect()
+                            print("[POST-IDX 10] gc.collect() done")
+                        except Exception as e:
+                            print(f"[POST-IDX ERROR] Exception in save/session block:\n{_traceback.format_exc()}")
+                            st.error(f"Index error: {e}")
+                            st.stop()
+
+                        print("[POST-IDX 11] Exited inner try — calling st.rerun()")
+                        try:
+                            st.rerun()
+                            print("[POST-IDX 12] st.rerun() returned (should never reach here)")
+                        except BaseException as _re:
+                            print(f"[POST-IDX 13] st.rerun() raised {type(_re).__name__} — propagating")
+                            raise
+                    finally:
+                        print("[POST-IDX FINALLY] finally block entered")
+                        if pdf_path:
+                            try:
+                                os.unlink(pdf_path)
+                                print("[POST-IDX FINALLY] temp PDF deleted OK")
+                            except OSError as _oe:
+                                print(f"[POST-IDX FINALLY] OSError deleting temp PDF: {_oe}")
+                                pass
+                            except Exception as _ue:
+                                print(f"[POST-IDX FINALLY] UNEXPECTED error deleting temp PDF:\n{_traceback.format_exc()}")
+                        print("[POST-IDX FINALLY] done")
 
     # ── Load saved ─────────────────────────────────────────────────────────────
     with tab_saved:
@@ -393,9 +479,8 @@ if st.session_state.vectorstore is None:
             if st.button("Load Index", type="primary"):
                 with st.spinner("Loading embedding model and index…"):
                     try:
-                        emb = get_embeddings()
-                        vs  = load_index(emb)
-                        st.session_state.vectorstore = vs
+                        st.session_state.index_ready = True
+                        st.session_state.index_path  = "faiss_index"
                         st.session_state.doc_name    = "Loaded from disk"
                         st.session_state.doc_chunks  = 0
                         st.rerun()
@@ -433,10 +518,7 @@ else:
         )
     with col_btn:
         if st.button("New document", use_container_width=True):
-            st.session_state.vectorstore  = None
-            st.session_state.chat_history = []
-            st.session_state.doc_name     = ""
-            st.session_state.doc_chunks   = 0
+            _clear_document_state()
             st.rerun()
 
     st.markdown("<div style='height:1.2rem'></div>", unsafe_allow_html=True)
@@ -472,10 +554,13 @@ else:
             with st.chat_message("assistant"):
                 with st.spinner("Generating answer…"):
                     try:
-                        chain  = build_chain(st.session_state.vectorstore, groq_key, groq_model, top_k)
+                        vs = _load_active_vectorstore()
+                        chain  = build_chain(vs, groq_key, groq_model, top_k)
                         answer = chain.invoke(query)
                         st.markdown(answer)
                         st.session_state.chat_history.append({"q": query, "a": answer})
+                        del vs
+                        gc.collect()
                     except Exception as e:
                         err = str(e)
                         if "401" in err or "api_key" in err.lower():
