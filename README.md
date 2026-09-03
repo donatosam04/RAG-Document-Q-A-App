@@ -1,66 +1,84 @@
-# 📄 RAG PDF Chatbot
+# DocMind — RAG PDF Chatbot
 
-Chat with any PDF using **Groq** (free LLM API) + **Sentence Transformers** (local embeddings) + **FAISS** — all free, no GPU needed.
+A Retrieval-Augmented Generation application that lets users
+upload PDF documents and ask natural-language questions about
+their contents.
 
----
+The application retrieves relevant sections of the document
+using semantic similarity search and passes that context to
+an LLM to generate grounded responses.
 
-## 🚀 Quick Start (Local)
+## Live Demo
 
-```bash
-# 1. Install dependencies
-pip install -r requirements.txt
+[Live Demo]
 
-# 2. Set your Groq API key (get one free at https://console.groq.com)
-cp .env.example .env
-# Edit .env and paste your key
+## Features
 
-# 3. Run
-streamlit run app.py
-```
+- Upload and process PDF documents
+- Automatic text extraction and chunking
+- Local semantic embeddings using Sentence Transformers
+- FAISS vector similarity search
+- Configurable retrieval depth (top-k)
+- Multiple Groq-hosted LLM options
+- Context-grounded responses
+- Persistent FAISS indexes
+- Chat history
+- API connectivity testing
+- Deployed application
 
-Then open [http://localhost:8501](http://localhost:8501).
+## Architecture
 
-> You can also enter the API key directly in the sidebar — no `.env` file required.
+PDF
+ ↓
+PyPDF
+ ↓
+Text Chunking
+ ↓
+Sentence Transformers
+ ↓
+FAISS
+ ↓
+Similarity Retrieval
+ ↓
+Relevant Context
+ ↓
+Groq LLM
+ ↓
+Generated Answer
 
----
+## Tech Stack
 
-## ☁️ Free Cloud Deployment
+| Technology | Purpose |
+|---|---|
+| Python | Application logic |
+| Streamlit | Web UI |
+| LangChain | RAG orchestration |
+| PyPDF | PDF text extraction |
+| Sentence Transformers | Local embeddings |
+| FAISS | Vector similarity search |
+| Groq | LLM inference |
 
-### Hugging Face Spaces (Streamlit)
-1. Push this repo to HF
-2. Settings → Repository secrets → add `GROQ_API_KEY`
+## How It Works
 
-### Streamlit Community Cloud
-1. Connect your GitHub repo
-2. App Settings → Secrets → add:
-   ```
-   GROQ_API_KEY = "gsk_..."
-   ```
+1. User uploads a PDF.
+2. The PDF is parsed into text.
+3. Text is split into overlapping chunks.
+4. Each chunk is converted into an embedding.
+5. Embeddings are stored in a FAISS index.
+6. User submits a question.
+7. The question is matched against the indexed chunks.
+8. The most relevant chunks are retrieved.
+9. Retrieved context is passed to the LLM.
+10. The application returns a document-grounded answer.
 
-### Render
-1. New Web Service → connect repo
-2. Environment → add `GROQ_API_KEY`
+## Running Locally
 
----
+...
 
-## 🏗️ Stack
+## Deployment
 
-| Component | Package | Purpose |
-|-----------|---------|---------|
-| LLM | `langchain-groq` + Groq API | Free, fast text generation |
-| Embeddings | `sentence-transformers` | Local vector embeddings (no API key) |
-| Vector DB | `faiss-cpu` | In-memory similarity search |
-| PDF parsing | `pypdf` | Extract text from PDFs |
-| UI | `streamlit` | Web interface |
-| Orchestration | `langchain` (LCEL) | RAG pipeline |
+...
 
----
+## Project Structure
 
-## 🤖 Supported Models (all free on Groq)
-
-- `llama3-8b-8192` — fastest, great for most tasks
-- `llama3-70b-8192` — smarter, slower
-- `llama-3.1-8b-instant` — instant responses
-- `llama-3.3-70b-versatile` — best quality
-- `gemma2-9b-it` — Google's Gemma 2
-- `mixtral-8x7b-32768` — longest context window
+...
